@@ -44,6 +44,10 @@ public final class HookManager {
         load();
     }
 
+    public boolean hasPlaceholders() {
+        return placeholder != null;
+    }
+
     @NotNull
     public String applyPlaceholders(@NotNull Player player, @NotNull String text) {
         return placeholder != null ? PlaceholderHook.apply(player, text) : text;

@@ -35,6 +35,7 @@ public enum ConfigKeys {
     VISUAL_PARTICLE_INTERVAL("visuals.particle-interval"),
     VISUAL_WATCHDOG_INTERVAL("visuals.watchdog-interval"),
     VISUAL_HOLOGRAM_LINE_WIDTH("visuals.hologram-line-width"),
+    VISUAL_PLACEHOLDER_INTERVAL("visuals.placeholder-refresh-interval"),
 
     SAVE_INTERVAL("save-interval");
 

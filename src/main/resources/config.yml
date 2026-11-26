@@ -97,8 +97,9 @@ visuals:
   watchdog-interval: 100
   # Max width of a hologram line in pixels before it wraps.
   hologram-line-width: 200
+  placeholder-refresh-interval: 20
 
 # Ticks between saving edited blocks to the database. Edits are batched, so a block is written once per interval.
 save-interval: 40
 
-version: 1
+version: 2

@@ -25,6 +25,7 @@ import org.bukkit.entity.Display;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Interaction;
 import org.bukkit.entity.ItemDisplay;
+import org.bukkit.entity.Player;
 import org.bukkit.entity.TextDisplay;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.util.Transformation;
@@ -33,10 +34,15 @@ import org.jetbrains.annotations.Nullable;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 public final class VisualService {
@@ -50,6 +56,7 @@ public final class VisualService {
     private MyScheduledTask animationTask;
     private MyScheduledTask particleTask;
     private MyScheduledTask watchdogTask;
+    private MyScheduledTask placeholderTask;
     private long animationTicks;
 
     public VisualService(@NotNull ClickableBlockManager manager) {
@@ -64,10 +71,12 @@ public final class VisualService {
         int animation = Math.max(1, ConfigKeys.VISUAL_ANIMATION_INTERVAL.getInt(2));
         int particles = Math.max(1, ConfigKeys.VISUAL_PARTICLE_INTERVAL.getInt(20));
         int watchdog = Math.max(20, ConfigKeys.VISUAL_WATCHDOG_INTERVAL.getInt(100));
+        int placeholders = Math.max(1, ConfigKeys.VISUAL_PLACEHOLDER_INTERVAL.getInt(20));
 
         animationTask = ClickableBlocks.getScheduler().runTaskTimer(() -> animate(animation), animation, animation);
         particleTask = ClickableBlocks.getScheduler().runTaskTimer(this::particles, particles, particles);
         watchdogTask = ClickableBlocks.getScheduler().runTaskTimer(this::watchdog, watchdog, watchdog);
+        placeholderTask = ClickableBlocks.getScheduler().runTaskTimer(this::refreshPlaceholders, placeholders, placeholders);
     }
 
     public void shutdown() {
@@ -250,11 +259,22 @@ public final class VisualService {
 
         if (!hologram.isVisible()) {
             handle.hologram = remove(handle.hologram);
+            handle.removeViewers();
+            handle.perPlayer = false;
             return;
         }
 
-        double top = block.getType().isDisplay() ? block.getDisplay().resolveHitboxHeight() / 2d : 0.5d;
-        Location location = anchor.clone().add(0, top + hologram.getHeight(), 0);
+        Location location = hologramLocation(block, anchor);
+
+        if (usesPlaceholders(hologram)) {
+            handle.hologram = remove(handle.hologram);
+            handle.perPlayer = true;
+            syncViewers(block, handle, world, location, true);
+            return;
+        }
+
+        handle.removeViewers();
+        handle.perPlayer = false;
 
         if (!isValid(handle.hologram)) {
             remove(handle.hologram);
@@ -262,9 +282,95 @@ public final class VisualService {
         } else teleportIfMoved(handle.hologram, location);
 
         TextDisplay text = handle.hologram;
-        text.text(MessageProcessor.toComponent(hologram.getLines().stream()
+        text.text(MessageProcessor.toComponent(hologramText(hologram, UnaryOperator.identity())));
+        styleHologram(text, hologram);
+    }
+
+    private void syncViewers(@NotNull ClickableBlock block, @NotNull VisualHandle handle, @NotNull World world, @NotNull Location location, boolean restyle) {
+        HologramSettings hologram = block.getHologram();
+        double range = 64d * hologram.getViewRange();
+        double rangeSquared = range * range;
+        Set<UUID> present = new HashSet<>();
+
+        for (Player player : world.getPlayers()) {
+            if (player.getLocation().distanceSquared(location) > rangeSquared) continue;
+
+            UUID uuid = player.getUniqueId();
+            present.add(uuid);
+
+            ViewerHologram viewer = handle.viewers.get(uuid);
+            boolean fresh = viewer == null || !isValid(viewer.entity);
+
+            if (fresh) {
+                if (viewer != null) remove(viewer.entity);
+                TextDisplay entity = world.spawn(location, TextDisplay.class, spawned -> {
+                    prepare(spawned, block);
+                    spawned.setVisibleByDefault(false);
+                });
+                viewer = new ViewerHologram(entity);
+                handle.viewers.put(uuid, viewer);
+                player.showEntity(ClickableBlocks.getInstance(), entity);
+            } else teleportIfMoved(viewer.entity, location);
+
+            if (fresh || restyle) styleHologram(viewer.entity, hologram);
+
+            String text = hologramText(hologram, line -> ClickableBlocks.getInstance().getHookManager().applyPlaceholders(player, line));
+            if (fresh || restyle || !text.equals(viewer.text)) {
+                viewer.text = text;
+                viewer.entity.text(MessageProcessor.toComponent(text));
+            }
+        }
+
+        Iterator<Map.Entry<UUID, ViewerHologram>> iterator = handle.viewers.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<UUID, ViewerHologram> entry = iterator.next();
+            if (present.contains(entry.getKey())) continue;
+            remove(entry.getValue().entity);
+            iterator.remove();
+        }
+    }
+
+    private void refreshPlaceholders() {
+        for (ClickableBlock block : manager.all()) {
+            if (!block.isEnabled() || !block.getHologram().isVisible()) continue;
+
+            VisualHandle handle = handles.get(block.getId());
+            if (handle == null) continue;
+
+            if (handle.perPlayer != usesPlaceholders(block.getHologram())) {
+                sync(block);
+                continue;
+            }
+
+            if (!handle.perPlayer) continue;
+
+            World world = block.getPosition().getWorld();
+            if (world == null || !block.getPosition().isLoaded()) continue;
+
+            syncViewers(block, handle, world, hologramLocation(block, displayLocation(block, world)), false);
+        }
+    }
+
+    private boolean usesPlaceholders(@NotNull HologramSettings hologram) {
+        if (!ClickableBlocks.getInstance().getHookManager().hasPlaceholders()) return false;
+        return hologram.getLines().stream().anyMatch(line -> line.indexOf('%') >= 0);
+    }
+
+    @NotNull
+    private Location hologramLocation(@NotNull ClickableBlock block, @NotNull Location anchor) {
+        double top = block.getType().isDisplay() ? block.getDisplay().resolveHitboxHeight() / 2d : 0.5d;
+        return anchor.clone().add(0, top + block.getHologram().getHeight(), 0);
+    }
+
+    @NotNull
+    private static String hologramText(@NotNull HologramSettings hologram, @NotNull UnaryOperator<String> placeholders) {
+        return hologram.getLines().stream()
+                .map(placeholders)
                 .map(MessageProcessor::process)
-                .collect(Collectors.joining("\n§r"))));
+                .collect(Collectors.joining("\n§r"));
+    }
+
+    private void styleHologram(@NotNull TextDisplay text, @NotNull HologramSettings hologram) {
         text.setBillboard(billboard(hologram.getBillboard()));
         text.setViewRange(hologram.getViewRange());
         text.setAlignment(TextDisplay.TextAlignment.CENTER);
@@ -375,7 +481,7 @@ public final class VisualService {
                 continue;
             }
 
-            if (handle == null || !handle.isHealthy(block)) sync(block);
+            if (handle == null || !handle.isHealthy(block, usesPlaceholders(block.getHologram()))) sync(block);
         }
 
         handles.keySet().removeIf(id -> {
@@ -398,10 +504,12 @@ public final class VisualService {
         if (animationTask != null) animationTask.cancel();
         if (particleTask != null) particleTask.cancel();
         if (watchdogTask != null) watchdogTask.cancel();
+        if (placeholderTask != null) placeholderTask.cancel();
 
         animationTask = null;
         particleTask = null;
         watchdogTask = null;
+        placeholderTask = null;
     }
 
     @Nullable
@@ -461,17 +569,24 @@ public final class VisualService {
         private volatile Interaction hitbox;
         private volatile BlockDisplay outline;
         private volatile TextDisplay hologram;
+        private volatile boolean perPlayer;
+        private final Map<UUID, ViewerHologram> viewers = new ConcurrentHashMap<>();
 
         private boolean contains(@NotNull Entity entity) {
-            return entity.equals(main) || entity.equals(hitbox) || entity.equals(outline) || entity.equals(hologram);
+            if (entity.equals(main) || entity.equals(hitbox) || entity.equals(outline) || entity.equals(hologram)) return true;
+            return viewers.values().stream().anyMatch(viewer -> entity.equals(viewer.entity));
         }
 
-        private boolean isHealthy(@NotNull ClickableBlock block) {
+        private boolean isHealthy(@NotNull ClickableBlock block, boolean placeholders) {
             if (!block.getPosition().equals(position)) return false;
 
             boolean display = block.getType().isDisplay();
             if (display != isValid(main) || display != isValid(hitbox)) return false;
-            if (block.getHologram().isVisible() != isValid(hologram)) return false;
+
+            if (!block.getHologram().isVisible()) {
+                if (isValid(hologram) || !viewers.isEmpty()) return false;
+            } else if (perPlayer != placeholders) return false;
+            else if (!perPlayer && !isValid(hologram)) return false;
 
             if (block.getType() == ClickableType.BLOCK && block.getDisplay().isGlow()) {
                 Block physical = block.getPosition().getBlock();
@@ -487,6 +602,21 @@ public final class VisualService {
             hitbox = remove(hitbox);
             outline = remove(outline);
             hologram = remove(hologram);
+            removeViewers();
+        }
+
+        private void removeViewers() {
+            viewers.values().forEach(viewer -> remove(viewer.entity));
+            viewers.clear();
+        }
+    }
+
+    private static final class ViewerHologram {
+        private final TextDisplay entity;
+        private String text;
+
+        private ViewerHologram(@NotNull TextDisplay entity) {
+            this.entity = entity;
         }
     }
 }
